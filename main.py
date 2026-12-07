@@ -14,7 +14,7 @@ import asyncio
 import shutil
 import subprocess
 import urllib.parse
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 
 from astrbot.api import star, logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -134,8 +134,9 @@ class Main(star.Star):
         # 仅新增这一行配置初始化
         self.config.setdefault("cookie", "")
         
-        self.waiting_users: Dict[str, Dict[str, Any]] = {}
+        self.waiting_users: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self.song_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._cache_seq: int = 0
         
         self.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
         self.api = NeteaseMusicAPI(self.config["api_url"], self.http_session)
@@ -153,6 +154,22 @@ class Main(star.Star):
         
         self.cleanup_task: Optional[asyncio.Task] = None
 
+    @staticmethod
+    def _selection_key(event: AstrMessageEvent) -> Tuple[str, str]:
+        """Build a per-sender selection key so group members cannot hijack each other."""
+        session_id = str(event.get_session_id())
+        get_sender = getattr(event, "get_sender_id", None)
+        sender_id = get_sender() if callable(get_sender) else None
+        return (session_id, "" if sender_id is None else str(sender_id))
+
+    def _build_cache_key(self, selection_key: Tuple[str, str]) -> str:
+        """Build a unique, collision-free cache key scoped to (session_id, sender_id)."""
+        self._cache_seq += 1
+        session_id, sender_id = selection_key
+        safe_session = urllib.parse.quote(session_id, safe="")
+        safe_sender = urllib.parse.quote(sender_id, safe="")
+        return f"{safe_session}:{safe_sender}:{int(time.time())}:{self._cache_seq}"
+
     # --- Lifecycle Hooks ---
 
     async def initialize(self):
@@ -169,28 +186,34 @@ class Main(star.Star):
             except asyncio.CancelledError:
                 logger.info("Netease Music plugin: Background cleanup task cancelled.")
         
+        self.waiting_users.clear()
+        self.song_cache.clear()
+
         if self.http_session and not self.http_session.closed:
             await self.http_session.close()
             logger.info("Netease Music plugin: HTTP session closed.")
+
+    def _cleanup_expired_sessions(self, now: Optional[float] = None) -> int:
+        """Remove expired per-sender waiting entries and their cached song lists."""
+        current = time.time() if now is None else now
+        expired_sessions = [
+            (selection_key, user_session["key"])
+            for selection_key, user_session in list(self.waiting_users.items())
+            if user_session["expire"] < current
+        ]
+
+        if expired_sessions:
+            logger.info(f"Netease Music plugin: Cleaning up {len(expired_sessions)} expired session(s).")
+            for selection_key, cache_key in expired_sessions:
+                self.waiting_users.pop(selection_key, None)
+                self.song_cache.pop(cache_key, None)
+        return len(expired_sessions)
 
     async def _periodic_cleanup(self):
         """A background task that runs periodically to clean up expired sessions."""
         while True:
             await asyncio.sleep(60)  # Run every 60 seconds
-            now = time.time()
-            expired_sessions = []
-            
-            for session_id, user_session in self.waiting_users.items():
-                if user_session['expire'] < now:
-                    expired_sessions.append((session_id, user_session['key']))
-            
-            if expired_sessions:
-                logger.info(f"Netease Music plugin: Cleaning up {len(expired_sessions)} expired session(s).")
-                for session_id, cache_key in expired_sessions:
-                    if session_id in self.waiting_users:
-                        del self.waiting_users[session_id]
-                    if cache_key in self.song_cache:
-                        del self.song_cache[cache_key]
+            self._cleanup_expired_sessions()
 
     # --- Event Handlers ---
 
@@ -215,13 +238,14 @@ class Main(star.Star):
     @filter.regex(r"^\d+$", priority=999)
     async def number_selection_handler(self, event: AstrMessageEvent):
         """Handles user's numeric choice from the search results."""
-        session_id = event.get_session_id()
-        if session_id not in self.waiting_users:
+        selection_key = self._selection_key(event)
+        user_session = self.waiting_users.get(selection_key)
+        if user_session is None:
             return
 
-        user_session = self.waiting_users[session_id]
         if time.time() > user_session["expire"]:
-            # Let the periodic cleanup handle the removal
+            self.waiting_users.pop(selection_key, None)
+            self.song_cache.pop(user_session["key"], None)
             return
 
         try:
@@ -236,7 +260,7 @@ class Main(star.Star):
         event.stop_event()
 
         # Fix: 先清掉 waiting_users，防止平台重试/重复事件导致重复发消息
-        del self.waiting_users[session_id]
+        self.waiting_users.pop(selection_key, None)
 
         await self.play_selected_song(event, user_session["key"], num)
 
@@ -255,8 +279,8 @@ class Main(star.Star):
             await event.send(MessageChain([Plain(f"对不起主人...我...我没能找到「{keyword}」这首歌喵... T_T")]))
             return
 
-        cache_key = f"{event.get_session_id()}_{int(time.time())}"
-        self.song_cache[cache_key] = songs
+        selection_key = self._selection_key(event)
+        cache_key = self._build_cache_key(selection_key)
 
         response_lines = [f"主人，我为您找到了 {len(songs)} 首歌曲喵！请回复数字告诉我您想听哪一首~"]
         for i, song in enumerate(songs, 1):
@@ -268,7 +292,11 @@ class Main(star.Star):
 
         await event.send(MessageChain([Plain("\n".join(response_lines))]))
 
-        self.waiting_users[event.get_session_id()] = {"key": cache_key, "expire": time.time() + 60}
+        previous = self.waiting_users.get(selection_key)
+        if previous and previous.get("key") != cache_key:
+            self.song_cache.pop(previous["key"], None)
+        self.song_cache[cache_key] = songs
+        self.waiting_users[selection_key] = {"key": cache_key, "expire": time.time() + 60}
 
     async def play_selected_song(self, event: AstrMessageEvent, cache_key: str, num: int):
         """Plays the song selected by the user."""
