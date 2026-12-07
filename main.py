@@ -14,7 +14,7 @@ import asyncio
 import shutil
 import subprocess
 import urllib.parse
-from typing import Dict, Any, Optional, List
+from typing import Any, Awaitable, Dict, List, Optional, Set
 
 from astrbot.api import star, logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -152,6 +152,7 @@ class Main(star.Star):
             logger.warning("Netease Music plugin: ffmpeg not found in PATH. Record (voice) may fail.")
         
         self.cleanup_task: Optional[asyncio.Task] = None
+        self._bg_tasks: Set[asyncio.Task[Any]] = set()
 
     # --- Lifecycle Hooks ---
 
@@ -168,7 +169,17 @@ class Main(star.Star):
                 await self.cleanup_task
             except asyncio.CancelledError:
                 logger.info("Netease Music plugin: Background cleanup task cancelled.")
-        
+
+        pending_bg = [task for task in list(self._bg_tasks) if not task.done()]
+        for task in pending_bg:
+            task.cancel()
+        if pending_bg:
+            await asyncio.gather(*pending_bg, return_exceptions=True)
+            logger.info(
+                f"Netease Music plugin: Cancelled {len(pending_bg)} background voice task(s)."
+            )
+        self._bg_tasks.clear()
+
         if self.http_session and not self.http_session.closed:
             await self.http_session.close()
             logger.info("Netease Music plugin: HTTP session closed.")
@@ -342,3 +353,211 @@ class Main(star.Star):
                 await event.send(MessageChain([Plain(f"🔊 点击播放：{audio_url}")]))
             else:
                 raise
+
+    # --- LLM Tool & Async Voice Delivery ---
+
+    def _on_bg_task_done(self, task: asyncio.Task[Any]) -> None:
+        """Removes finished background tasks and logs unexpected exceptions."""
+        self._bg_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                f"Netease Music plugin: Background task {task.get_name()} failed unexpectedly: {exc!s}"
+            )
+
+    def _spawn_bg_task(
+        self, coro: Awaitable[Any], *, name: Optional[str] = None
+    ) -> asyncio.Task[Any]:
+        """Tracks a background task with a strong reference until completion or shutdown."""
+        task: asyncio.Task[Any] = asyncio.create_task(coro, name=name)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._on_bg_task_done)
+        return task
+
+    @staticmethod
+    def _unwrap_llm_event(event: Any) -> Any:
+        """Extracts the underlying AstrMessageEvent when AstrBot passes a ContextWrapper."""
+        return getattr(getattr(event, "context", None), "event", None) or event
+
+    async def _build_song_card_components(
+        self,
+        title: str,
+        artists: str,
+        album: str,
+        dur_str: str,
+        cover_url: str,
+    ) -> List[Any]:
+        """Builds the song info text and optional cover image components."""
+        detail_text = (
+            f"♪ 歌名：{title}\n"
+            f"🎤 歌手：{artists}\n"
+            f"💿 专辑：{album}\n"
+            f"⏳ 时长：{dur_str}\n"
+            f"✨ 音质：{self.config['quality']}"
+        )
+        components: List[Any] = [Plain(detail_text)]
+        if cover_url:
+            try:
+                image_data = await self.api.download_image(cover_url)
+                if image_data:
+                    components.append(
+                        Image.fromBase64(base64.b64encode(image_data).decode())
+                    )
+            except Exception as e:
+                logger.warning(
+                    f"Netease Music plugin: [play_song] Cover download failed, sending text-only card: {e!s}"
+                )
+        return components
+
+    async def _send_voice_fallback(
+        self,
+        event: AstrMessageEvent,
+        song_id: Any,
+        title: str,
+        artists: str,
+        audio_url: str,
+    ) -> None:
+        """Sends a playable link fallback card if background voice delivery fails."""
+        song_page_url = f"https://music.163.com/#/song?id={song_id}"
+        fallback_text = (
+            f"🔊 语音发送失败，可直接点击播放：《{title} - {artists}》\n"
+            f"播放链接：{audio_url}\n"
+            f"歌曲页面：{song_page_url}"
+        )
+        try:
+            await event.send(MessageChain([Plain(fallback_text)]))
+        except Exception as e:
+            logger.warning(
+                f"Netease Music plugin: [play_song] Fallback link send failed for song {song_id}: {e!s}"
+            )
+
+    async def _deliver_voice_in_background(
+        self,
+        event: AstrMessageEvent,
+        song_id: Any,
+        title: str,
+        artists: str,
+        audio_url: str,
+    ) -> None:
+        """Uploads and sends the audio voice message asynchronously without blocking LLM tool return."""
+        try:
+            await event.send(MessageChain([Record(file=audio_url)]))
+        except asyncio.CancelledError:
+            logger.info(
+                f"Netease Music plugin: [play_song] Background voice delivery cancelled for song {song_id}."
+            )
+            raise
+        except Exception as e:
+            logger.warning(
+                f"Netease Music plugin: [play_song] Background voice delivery failed for song {song_id}, falling back to link: {e!s}"
+            )
+            await self._send_voice_fallback(event, song_id, title, artists, audio_url)
+
+    @filter.llm_tool()
+    async def play_song(self, event: AstrMessageEvent, song_name: str) -> str:
+        """当用户希望在聊天中点歌、放一首歌，或希望你主动分享一首歌曲时调用。会自动搜索最匹配的歌曲、校验真实播放直链，先直发歌曲封面信息卡，再后台异步上传语音消息。
+
+        Args:
+            song_name(string): 要搜索并播放的歌名，可附带歌手名以提高准确度，例如 "Lemon 米津玄师"。
+        """
+        cleaned_name = str(song_name or "").strip()
+        if not cleaned_name:
+            return "点歌失败：歌名不能为空，请提供要播放的歌名。"
+
+        astr_event = self._unwrap_llm_event(event)
+
+        try:
+            songs = await self.api.search_songs(cleaned_name, self.config["search_limit"])
+        except (asyncio.TimeoutError, aiohttp.ClientError, OSError) as e:
+            logger.error(f"Netease Music plugin: [play_song] API search failed: {e!s}")
+            return "点歌失败：无法连接到网易云音乐 API 服务，请检查服务是否正常运行。"
+        except Exception as e:
+            logger.error(f"Netease Music plugin: [play_song] Unexpected search error: {e!s}")
+            return "点歌失败：搜索歌曲时发生异常，请稍后重试。"
+
+        if not songs or not isinstance(songs[0], dict) or not songs[0].get("id"):
+            return f"未找到与「{cleaned_name}」匹配的歌曲，请换个歌名或加上歌手名再试。"
+
+        first_song = songs[0]
+        song_id = first_song["id"]
+
+        try:
+            song_details = await self.api.get_song_details(song_id)
+        except Exception as e:
+            logger.error(
+                f"Netease Music plugin: [play_song] Detail fetch failed for song {song_id}: {e!s}"
+            )
+            return f"点歌失败：获取歌曲「{first_song.get('name') or cleaned_name}」详情失败，请稍后重试。"
+
+        if not isinstance(song_details, dict) or not song_details:
+            return f"点歌失败：无法获取歌曲「{first_song.get('name') or cleaned_name}」的详细信息。"
+
+        title = str(song_details.get("name") or first_song.get("name") or cleaned_name)
+        artists = (
+            " / ".join(
+                str(a["name"])
+                for a in (song_details.get("ar") or [])
+                if isinstance(a, dict) and a.get("name")
+            )
+            or "未知歌手"
+        )
+        album_info = song_details.get("al")
+        album = (
+            str(album_info.get("name"))
+            if isinstance(album_info, dict) and album_info.get("name")
+            else "未知专辑"
+        )
+        cover_url = (
+            str(album_info.get("picUrl"))
+            if isinstance(album_info, dict) and album_info.get("picUrl")
+            else ""
+        )
+        try:
+            duration_ms = max(0, int(song_details.get("dt") or 0))
+        except (TypeError, ValueError):
+            duration_ms = 0
+        dur_str = f"{duration_ms // 60000}:{(duration_ms % 60000) // 1000:02d}"
+
+        # Synchronously verify a real playable stream URL before reporting success to the LLM
+        try:
+            audio_url = await self.api.get_audio_url(
+                song_id,
+                self.config["quality"],
+                self.config.get("cookie", ""),
+            )
+        except (asyncio.TimeoutError, aiohttp.ClientError, OSError) as e:
+            logger.error(
+                f"Netease Music plugin: [play_song] Audio URL fetch failed for song {song_id}: {e!s}"
+            )
+            return f"点歌失败：获取《{title} - {artists}》播放链接时网络异常，请稍后重试。"
+        except Exception as e:
+            logger.error(
+                f"Netease Music plugin: [play_song] Unexpected audio URL error for song {song_id}: {e!s}"
+            )
+            return f"点歌失败：获取《{title} - {artists}》播放链接失败，请稍后重试。"
+
+        resolved_url = str(audio_url or "").strip()
+        if not resolved_url:
+            return f"点歌失败：《{title} - {artists}》暂无可用播放链接（可能需要 VIP 会员或暂无版权）。"
+
+        # Send cover + song info card immediately, then offload heavy voice upload to background
+        info_components = await self._build_song_card_components(
+            title, artists, album, dur_str, cover_url
+        )
+        try:
+            await astr_event.send(MessageChain(info_components))
+        except Exception as e:
+            logger.error(
+                f"Netease Music plugin: [play_song] Info card send failed for song {song_id}: {e!s}"
+            )
+            return f"点歌失败：发送《{title} - {artists}》歌曲信息卡失败，请稍后重试。"
+
+        self._spawn_bg_task(
+            self._deliver_voice_in_background(
+                astr_event, song_id, title, artists, resolved_url
+            ),
+            name=f"netease-voice-{song_id}",
+        )
+        return f"已发送《{title} - {artists}》的歌曲信息卡，语音正在后台上传发送中。"
