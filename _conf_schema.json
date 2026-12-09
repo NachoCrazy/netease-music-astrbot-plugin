@@ -1,26 +1,48 @@
 {
   "api_url": {
+    "description": "网易云 API 服务地址",
     "type": "string",
-    "label": "网易云 API 地址",
-    "description": "自行部署的 NeteaseCloudMusicApi 服务地址，例如：http://127.0.0.1:3000",
+    "hint": "自行部署的 NeteaseCloudMusicApi 服务地址，例如：http://127.0.0.1:3000。",
     "default": "http://127.0.0.1:3000"
   },
   "quality": {
+    "description": "优先音质",
     "type": "string",
-    "label": "优先音质",
-    "description": "优先获取的音质（lossless / exhigh / higher / standard）。如果不可用，插件会自动尝试更低的音质。",
+    "hint": "播放时优先申请的音质档位；如果当前歌曲不支持所选音质，插件会自动向下尝试更低音质。无损及以上档位通常需要配置 VIP Cookie。",
+    "options": [
+      "jymaster",
+      "dolby",
+      "sky",
+      "jyeffect",
+      "hires",
+      "lossless",
+      "exhigh",
+      "higher",
+      "standard"
+    ],
+    "labels": [
+      "超清母带 (jymaster)",
+      "杜比全景声 (dolby)",
+      "沉浸环绕声 (sky)",
+      "高清环绕声 (jyeffect)",
+      "Hi-Res 高解析度 (hires)",
+      "无损音质 FLAC (lossless)",
+      "极高音质 · 推荐 (exhigh)",
+      "较高音质 (higher)",
+      "标准音质 (standard)"
+    ],
     "default": "exhigh"
   },
   "search_limit": {
+    "description": "搜索结果数量",
     "type": "int",
-    "label": "搜索结果数量",
-    "description": "每次搜索时，向用户展示的歌曲选项数量。",
+    "hint": "每次搜索时向用户展示的候选歌曲数量（建议 5~10，有效范围 1~50）。",
     "default": 5
   },
   "cookie": {
+    "description": "网易云 Cookie（可选）",
     "type": "text",
-    "label": "网易云 Cookie",
-    "description": "登录网易云网页版后，从浏览器开发者工具复制 Cookie。填写后可播放 VIP 歌曲。",
+    "hint": "登录网易云网页版后，从浏览器开发者工具复制 Cookie；填写后可播放 VIP 歌曲。",
     "default": ""
   }
 }
