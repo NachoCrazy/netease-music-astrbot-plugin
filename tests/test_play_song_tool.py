@@ -845,3 +845,33 @@ async def test_play_song_preview_only_and_strict_version_guard():
         await plugin.terminate()
 
 
+def test_conf_schema_astrbot_v4_compliance():
+    """_conf_schema.json uses AstrBot description/hint fields and friendly quality dropdown labels."""
+    import json
+
+    schema_path = PLUGIN_PATH.parent / "_conf_schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+
+    assert set(schema.keys()) == {"api_url", "quality", "search_limit", "cookie"}
+    for key, meta in schema.items():
+        assert "label" not in meta, f"{key} must not use unrecognized AstrBot field 'label'"
+        assert isinstance(meta.get("description"), str) and 2 <= len(meta["description"]) <= 24
+        assert isinstance(meta.get("hint"), str) and len(meta["hint"]) >= 10
+
+    quality_meta = schema["quality"]
+    expected_qualities = [
+        "jymaster",
+        "dolby",
+        "sky",
+        "jyeffect",
+        "hires",
+        "lossless",
+        "exhigh",
+        "higher",
+        "standard",
+    ]
+    assert quality_meta["options"] == expected_qualities
+    assert len(quality_meta["labels"]) == len(expected_qualities)
+    assert quality_meta["default"] in quality_meta["options"]
+    assert all("dolby" not in lbl or "杜比" in lbl for lbl in quality_meta["labels"])
+    assert any("杜比" in lbl for lbl in quality_meta["labels"])
