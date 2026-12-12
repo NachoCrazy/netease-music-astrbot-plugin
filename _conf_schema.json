@@ -1,26 +1,62 @@
 {
   "api_url": {
     "type": "string",
-    "label": "网易云 API 地址",
-    "description": "自行部署的 NeteaseCloudMusicApi 服务地址，例如：http://127.0.0.1:3000",
+    "description": "网易云 API 地址",
+    "hint": "自行部署的 NeteaseCloudMusicApi 服务地址，例如：http://127.0.0.1:3000",
     "default": "http://127.0.0.1:3000"
   },
   "quality": {
     "type": "string",
-    "label": "优先音质",
-    "description": "优先获取的音质（lossless / exhigh / higher / standard）。如果不可用，插件会自动尝试更低的音质。",
+    "description": "优先音质",
+    "hint": "可选标准/较高/极高/无损/Hi-Res/杜比全景声等档位，括号内为客户端显示名，后台会自动转换为 API 音质代码。kHz/bit 为采样率/位深，kbps 为码率；这些只是规格上限，实际以返回音源为准。特殊声效不可用时会尝试 Hi-Res 及以下普通音质，普通音质只向下降级。可用音质取决于歌曲与账号权限，QQ 语音可能再次转码。",
+    "options": [
+      "standard",
+      "higher",
+      "exhigh",
+      "lossless",
+      "hires",
+      "jyeffect",
+      "dolby",
+      "vivid",
+      "jymaster",
+      "sky"
+    ],
+    "labels": [
+      "标准（Standard） · 128kbps",
+      "较高（Higher） · API 额外档位，通常 192kbps",
+      "极高（HQ） · 320kbps",
+      "无损（SQ） · 44.1–48kHz / 16bit / 2 声道",
+      "高解析度无损（Hi-Res） · 48–192kHz / 24bit / 2 声道",
+      "高清臻音（Spatial Audio） · 96kHz / 24bit / 2 声道",
+      "杜比全景声（Dolby Atmos） · 48kHz / 最高 7.1.4 声道",
+      "臻音全景声（Audio Vivid） · 44.1kHz / 16bit / 最高 7.1.4 声道",
+      "超清母带（Master） · 192kHz / 24bit / 2 声道",
+      "沉浸环绕声（Surround Audio） · 44.1kHz / 16bit / 5.1 或 2 声道"
+    ],
     "default": "exhigh"
   },
   "search_limit": {
     "type": "int",
-    "label": "搜索结果数量",
-    "description": "每次搜索时，向用户展示的歌曲选项数量。",
+    "description": "搜索结果数量",
+    "hint": "每次搜索时，向用户展示的歌曲选项数量。",
     "default": 5
+  },
+  "send_cover": {
+    "type": "bool",
+    "description": "发送封面图",
+    "hint": "仅控制专辑封面图片，不影响歌曲文字信息或音频。关闭后不下载封面图片。",
+    "default": true
+  },
+  "send_song_info": {
+    "type": "bool",
+    "description": "发送歌曲信息",
+    "hint": "控制播放时的歌曲介绍文字（歌名、歌手、专辑、时长、音质及提示语），不影响封面图片、音频或搜索选歌列表。",
+    "default": true
   },
   "cookie": {
     "type": "text",
-    "label": "网易云 Cookie",
-    "description": "登录网易云网页版后，从浏览器开发者工具复制 Cookie。填写后可播放 VIP 歌曲。",
+    "description": "网易云 Cookie",
+    "hint": "登录网易云网页版后，从浏览器开发者工具复制 Cookie。填写后可播放 VIP 歌曲。",
     "default": ""
   }
 }
