@@ -16,8 +16,9 @@ import aiohttp
 import asyncio
 import shutil
 import subprocess
+import unicodedata
 import urllib.parse
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, NamedTuple
 
 from astrbot.api import star, logger
@@ -25,6 +26,8 @@ from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.star.filter.command import GreedyStr
 from astrbot.api.message_components import Plain, Image, Record
+
+_llm_tool = getattr(filter, "llm_tool", lambda *args, **kwargs: (lambda fn: fn))
 
 DEFAULT_REQUEST_TIMEOUT = aiohttp.ClientTimeout(
     total=20, connect=10, sock_connect=10, sock_read=20
@@ -117,6 +120,607 @@ class AudioResult(NamedTuple):
     url: str | None
     status: str
     info: dict[str, Any]
+
+
+class ResolvedSong(NamedTuple):
+    """已拉取详情并归一化的歌曲元数据。"""
+
+    song_id: Any
+    title: str
+    artists: str
+    album: str
+    dur_str: str
+    cover_url: str
+    duration_ms: int
+
+
+# --- 选曲归一化与四维确定性重排引擎（Pure Python，零词表、零硬编码角色名） ---
+
+_CJK_VARIANT_TABLE = str.maketrans(
+    {
+        "馬": "马", "黒": "黑", "戀": "恋", "愛": "爱", "夢": "梦",
+        "樂": "乐", "楽": "乐", "彈": "弹", "弾": "弹", "鍵": "键",
+        "練": "练", "習": "习", "別": "别", "為": "为", "爲": "为",
+        "聲": "声", "協": "协", "響": "响", "鳴": "鸣", "圓": "圆",
+        "華": "华", "麗": "丽", "鋼": "钢", "師": "师", "風": "风",
+        "雲": "云", "國": "国", "學": "学", "會": "会", "時": "时",
+        "書": "书", "長": "长", "開": "开", "關": "关", "間": "间",
+        "門": "门", "電": "电", "東": "东", "萬": "万", "與": "与",
+        "無": "无", "來": "来", "見": "见", "說": "说", "説": "说",
+        "語": "语", "詞": "词", "詩": "诗", "聽": "听", "聴": "听",
+        "涙": "泪", "淚": "泪", "桜": "樱", "櫻": "樱", "龍": "龙",
+        "竜": "龙", "號": "号", "選": "选", "錄": "录", "録": "录",
+        "實": "实", "実": "实", "體": "体", "發": "发", "発": "发",
+        "變": "变", "変": "变", "傳": "传", "伝": "传", "對": "对",
+        "対": "对", "單": "单", "単": "单", "獨": "独", "輕": "轻",
+        "軽": "轻", "遠": "远", "離": "离", "靜": "静", "題": "题",
+        "顏": "颜", "顔": "颜", "願": "愿", "類": "类", "顯": "显",
+        "顕": "显", "飛": "飞", "驚": "惊", "黃": "黄", "點": "点",
+        "譜": "谱", "譯": "译", "訳": "译", "歲": "岁", "歳": "岁",
+        "歸": "归", "帰": "归", "氣": "气", "気": "气", "繪": "绘",
+        "絵": "绘", "續": "续", "続": "续", "絕": "绝", "絶": "绝",
+        "紅": "红", "藍": "蓝", "葉": "叶", "廣": "广", "広": "广",
+        "邊": "边", "辺": "边", "澤": "泽", "沢": "泽", "轉": "转",
+        "転": "转", "殘": "残", "滿": "满", "満": "满", "溫": "温",
+        "燈": "灯", "純": "纯", "現": "现", "場": "场", "劇": "剧",
+        "終": "终", "舊": "旧", "覺": "觉", "覚": "觉", "觀": "观",
+        "観": "观", "証": "证", "證": "证", "讓": "让", "譲": "让",
+        "鐵": "铁", "鉄": "铁", "銀": "银", "鐘": "钟", "陰": "阴",
+        "陽": "阳", "際": "际", "難": "难", "靈": "灵", "霊": "灵",
+        "韻": "韵", "頭": "头", "鳥": "鸟", "鳳": "凤",
+    }
+)
+
+_VERSION_SCRIPT_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("piano", "钢琴", "ピアノ"),
+    ("instrumental", "inst", "纯音乐", "伴奏", "offvocal"),
+    ("live", "现场", "ライブ"),
+    ("acoustic", "不插电", "アコースティック"),
+)
+_VERSION_TAG_TO_GROUP: dict[str, tuple[str, ...]] = {
+    tag: group for group in _VERSION_SCRIPT_GROUPS for tag in group
+}
+
+_PAREN_SEGMENT_RE = re.compile(r"\s*[\(\[【「『《][^()\[\]【】「」『』《》]*[\)\]】」』》]")
+_COMPACT_STRIP_RE = re.compile(r"[\W_]+")
+_TOKEN_SEGMENT_RE = re.compile(
+    r"[a-z0-9\u00c0-\u024f\u0400-\u04ff]+|[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+"
+)
+_CJK_RUN_RE = re.compile(r"^[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+$")
+_DIGITS_RE = re.compile(r"\d+")
+
+TOP_PLAYABLE_FALLBACK_LIMIT = 3
+MAX_CANDIDATE_POOL_SIZE = 25
+
+
+class SongCandidateMeta(NamedTuple):
+    """兼容 /cloudsearch (ar/al/alia/tns/dt) 与 /search 的统一候选元数据。"""
+
+    raw: dict[str, Any]
+    song_id: Any
+    title: str
+    title_aliases: tuple[str, ...]
+    artist_names: tuple[str, ...]
+    artist_aliases: tuple[str, ...]
+    album_name: str
+    album_aliases: tuple[str, ...]
+    duration_ms: int
+    raw_rank: int
+
+    @property
+    def artists_display(self) -> str:
+        return " / ".join(self.artist_names) if self.artist_names else "未知歌手"
+
+    @property
+    def album_display(self) -> str:
+        return self.album_name or "未知专辑"
+
+    @property
+    def dur_str(self) -> str:
+        return _format_duration(self.duration_ms)
+
+
+class RankedCandidate(NamedTuple):
+    """四维重排引擎输出的候选评分明细。"""
+
+    meta: SongCandidateMeta
+    score: float
+    title_score: float
+    artist_score: float
+    version_score: float
+    rank_score: float
+    title_matched: bool
+    artist_matched: bool
+    version_matched: bool
+    cross_script_relaxed: bool
+    eligible: bool
+
+
+def _norm_text(text: Any) -> str:
+    """NFKC 归一化 + 小写 + 简繁/日新字体单字折叠。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    return unicodedata.normalize("NFKC", raw).lower().translate(_CJK_VARIANT_TABLE)
+
+
+def _compact_text(normed: str) -> str:
+    """移除空白、标点与下划线。"""
+    return _COMPACT_STRIP_RE.sub("", normed) if normed else ""
+
+
+def _strip_parens(normed: str) -> str:
+    """剥离括号副标题（如 '(Piano Version)'），剥离后为空则回退原串。"""
+    stripped = normed
+    for _ in range(3):
+        nxt = _PAREN_SEGMENT_RE.sub(" ", stripped).strip()
+        if nxt == stripped:
+            break
+        stripped = nxt
+    return stripped or normed
+
+
+def _extract_match_tokens(normed: str) -> list[str]:
+    """拉丁/数字按整词切分，CJK/假名按字符 bigram（单字保留原字）切分。"""
+    tokens: list[str] = []
+    for seg in _TOKEN_SEGMENT_RE.findall(normed):
+        if _CJK_RUN_RE.match(seg):
+            if len(seg) == 1:
+                tokens.append(seg)
+            else:
+                for i in range(len(seg) - 1):
+                    tokens.append(seg[i : i + 2])
+        else:
+            tokens.append(seg)
+    return tokens
+
+
+def _script_flags(text: str) -> tuple[bool, bool, bool, bool, bool]:
+    """基于 Unicode 区块返回 (has_han, has_kana, has_latin, has_hangul, has_cyrillic)。"""
+    has_han = has_kana = has_latin = has_hangul = has_cyrillic = False
+    for ch in text:
+        cp = ord(ch)
+        if 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF:
+            has_han = True
+        elif 0x3040 <= cp <= 0x30FF:
+            has_kana = True
+        elif (
+            0x0041 <= cp <= 0x005A
+            or 0x0061 <= cp <= 0x007A
+            or 0x00C0 <= cp <= 0x024F
+        ):
+            has_latin = True
+        elif 0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF:
+            has_hangul = True
+        elif 0x0400 <= cp <= 0x04FF:
+            has_cyrillic = True
+    return has_han, has_kana, has_latin, has_hangul, has_cyrillic
+
+
+def _is_cross_script_title_pair(query_title: str, cand_title: str) -> bool:
+    """纯结构 Unicode 文字体系判定：全中文查询对日假名/拉丁/韩文/西里尔原题放行。"""
+    q_core = _strip_parens(_norm_text(query_title))
+    c_core = _strip_parens(_norm_text(cand_title))
+    if not q_core or not c_core:
+        return False
+
+    q_han, q_kana, q_latin, q_hangul, q_cyr = _script_flags(q_core)
+    if not (q_han and not q_kana and not q_latin and not q_hangul and not q_cyr):
+        return False
+
+    c_han, c_kana, c_latin, c_hangul, c_cyr = _script_flags(c_core)
+    cand_is_foreign = c_kana or c_hangul or c_cyr or (c_latin and not c_han)
+    if not cand_is_foreign:
+        return False
+
+    q_nums = set(_DIGITS_RE.findall(q_core))
+    if q_nums:
+        c_nums = set(_DIGITS_RE.findall(_norm_text(cand_title)))
+        if not (q_nums & c_nums):
+            return False
+    return True
+
+
+def _clean_str_list(values: Any) -> list[str]:
+    if not isinstance(values, list):
+        return []
+    out: list[str] = []
+    for item in values:
+        text = str(item or "").strip()
+        if text:
+            out.append(text)
+    return out
+
+
+def _extract_candidate_meta(song: dict[str, Any], raw_rank: int) -> SongCandidateMeta:
+    """从 /cloudsearch 或 /search 候选 dict 提取统一元数据。"""
+    title = str(song.get("name") or "").strip()
+    title_aliases = list(
+        dict.fromkeys(
+            _clean_str_list(song.get("alia"))
+            + _clean_str_list(song.get("alias"))
+            + _clean_str_list(song.get("tns"))
+            + _clean_str_list(song.get("transNames"))
+        )
+    )
+
+    raw_artists = _as_list(song.get("ar")) or _as_list(song.get("artists"))
+    artist_names: list[str] = []
+    artist_aliases: list[str] = []
+    for artist_obj in raw_artists:
+        if not isinstance(artist_obj, dict):
+            continue
+        name = str(artist_obj.get("name") or "").strip()
+        if name:
+            artist_names.append(name)
+        artist_aliases.extend(_clean_str_list(artist_obj.get("alias")))
+        artist_aliases.extend(_clean_str_list(artist_obj.get("alia")))
+        artist_aliases.extend(_clean_str_list(artist_obj.get("tns")))
+        artist_aliases.extend(_clean_str_list(artist_obj.get("transNames")))
+
+    album_obj = _as_dict(song.get("al")) or _as_dict(song.get("album"))
+    album_name = str(album_obj.get("name") or "").strip()
+    album_aliases = list(
+        dict.fromkeys(
+            _clean_str_list(album_obj.get("alias"))
+            + _clean_str_list(album_obj.get("alia"))
+            + _clean_str_list(album_obj.get("tns"))
+            + _clean_str_list(album_obj.get("transNames"))
+        )
+    )
+    raw_dt = song.get("dt") if song.get("dt") is not None else song.get("duration")
+
+    return SongCandidateMeta(
+        raw=song,
+        song_id=song.get("id"),
+        title=title,
+        title_aliases=tuple(title_aliases),
+        artist_names=tuple(dict.fromkeys(artist_names)),
+        artist_aliases=tuple(dict.fromkeys(artist_aliases)),
+        album_name=album_name,
+        album_aliases=tuple(album_aliases),
+        duration_ms=max(0, _as_int(raw_dt, 0)),
+        raw_rank=raw_rank,
+    )
+
+
+def _score_title_against_variant(
+    q_norm: str,
+    q_compact: str,
+    q_core_compact: str,
+    q_tokens: Sequence[str],
+    variant_text: str,
+    *,
+    is_primary: bool,
+) -> tuple[float, bool]:
+    v_norm = _norm_text(variant_text)
+    v_full = _compact_text(v_norm)
+    if not v_full:
+        return -60.0, False
+    v_core = _compact_text(_strip_parens(v_norm))
+
+    if q_compact == v_full:
+        return (50.0 if is_primary else 48.0), True
+    if q_compact == v_core or (q_core_compact and q_core_compact == v_core):
+        return (46.0 if is_primary else 44.0), True
+    if len(q_compact) >= 2 and q_compact in v_full:
+        return (36.0 if is_primary else 34.0), True
+    if len(v_core) >= 2 and v_core in q_compact:
+        ratio = len(v_core) / max(1, len(q_compact))
+        if ratio >= 0.20:
+            return 25.0 * ratio, True
+
+    if not q_tokens:
+        return -60.0, False
+    v_tokens = set(_extract_match_tokens(v_norm))
+    if not v_tokens:
+        return -60.0, False
+
+    matched = sum(1 for tok in q_tokens if tok in v_tokens)
+    recall = matched / len(q_tokens)
+    if recall >= 1.0:
+        return (28.0 if is_primary else 26.0), True
+    if recall >= 0.20:
+        return 25.0 * recall, True
+    return -60.0, False
+
+
+def _compute_title_score(query_title: str, meta: SongCandidateMeta) -> tuple[float, bool]:
+    """维度 A：标题 / 别名 / 译名匹配分（-60 .. +50）。"""
+    q_norm = _norm_text(query_title)
+    q_compact = _compact_text(q_norm)
+    if not q_compact:
+        return 0.0, True
+    q_core_compact = _compact_text(_strip_parens(q_norm))
+    q_tokens = _extract_match_tokens(q_norm)
+
+    best_score, best_matched = _score_title_against_variant(
+        q_norm, q_compact, q_core_compact, q_tokens, meta.title, is_primary=True
+    )
+    for alias in meta.title_aliases:
+        s, m = _score_title_against_variant(
+            q_norm, q_compact, q_core_compact, q_tokens, alias, is_primary=False
+        )
+        if (m and not best_matched) or (m == best_matched and s > best_score):
+            best_score, best_matched = s, m
+    return best_score, best_matched
+
+
+def _compute_artist_score(query_artist: str, meta: SongCandidateMeta) -> tuple[float, bool]:
+    """维度 B：歌手 / 演奏者 / 别名 / 专辑匹配分（-35 .. +45）。"""
+    qa_norm = _norm_text(query_artist)
+    qa_compact = _compact_text(qa_norm)
+    if not qa_compact:
+        return 0.0, False
+
+    artist_fields = [
+        _compact_text(_norm_text(x))
+        for x in (*meta.artist_names, *meta.artist_aliases)
+        if _compact_text(_norm_text(x))
+    ]
+    for field in artist_fields:
+        if qa_compact == field:
+            return 45.0, True
+
+    for field in artist_fields:
+        if len(qa_compact) >= 2 and (
+            qa_compact in field or (len(field) >= 2 and field in qa_compact)
+        ):
+            return 35.0, True
+
+    qa_tokens = _extract_match_tokens(qa_norm)
+    if len(qa_tokens) >= 2 and artist_fields:
+        combined_tokens = set(
+            _extract_match_tokens(
+                " ".join(_norm_text(x) for x in (*meta.artist_names, *meta.artist_aliases))
+            )
+        )
+        if all(tok in combined_tokens for tok in qa_tokens):
+            return 35.0, True
+
+    album_fields = [
+        _compact_text(_norm_text(x)) for x in (meta.album_name, *meta.album_aliases)
+    ]
+    for field in album_fields:
+        if field and len(qa_compact) >= 2 and (
+            qa_compact in field or (len(field) >= 2 and field in qa_compact)
+        ):
+            return 28.0, True
+
+    return -35.0, False
+
+
+def _match_version_token_in_pool(token_compact: str, pool_compact: str) -> bool:
+    if not token_compact or not pool_compact:
+        return False
+    if token_compact in pool_compact:
+        return True
+    group = _VERSION_TAG_TO_GROUP.get(token_compact)
+    if group:
+        return any(variant in pool_compact for variant in group)
+    return False
+
+
+def _compute_version_score(query_version: str, meta: SongCandidateMeta) -> tuple[float, bool]:
+    """维度 C：版本 / 编曲结构化匹配分（-12 .. +25）。"""
+    qv_norm = _norm_text(query_version)
+    qv_compact = _compact_text(qv_norm)
+    if not qv_compact:
+        return 0.0, False
+
+    meta_texts = [meta.title, *meta.title_aliases, meta.album_name, *meta.album_aliases]
+    pool_compact = " ".join(_compact_text(_norm_text(t)) for t in meta_texts if t)
+    if not pool_compact:
+        return -12.0, False
+
+    if _match_version_token_in_pool(qv_compact, pool_compact):
+        return 25.0, True
+
+    part_compacts = [
+        _compact_text(p)
+        for p in re.split(r"[\s/+,_-]+", qv_norm)
+        if _compact_text(p)
+    ]
+    if len(part_compacts) >= 2:
+        hits = sum(
+            1 for p in part_compacts if _match_version_token_in_pool(p, pool_compact)
+        )
+        if hits == len(part_compacts):
+            return 25.0, True
+        if hits / len(part_compacts) >= 0.5:
+            return 12.0, True
+
+    return -12.0, False
+
+
+def _compute_mixed_query_bonus(
+    song_name: str,
+    meta: SongCandidateMeta,
+    *,
+    has_artist: bool,
+    has_version: bool,
+) -> tuple[float, str]:
+    """旧式混合串兼容：artist 为空且 song_name 含空格多 token 时，将剩余 token 匹配歌手/专辑加分。"""
+    if has_artist:
+        return 0.0, ""
+    raw_parts = [p for p in re.split(r"\s+", song_name.strip()) if p]
+    if len(raw_parts) < 2:
+        return 0.0, ""
+
+    title_texts = [meta.title, *meta.title_aliases]
+    title_compact_joined = " ".join(
+        _compact_text(_norm_text(t)) for t in title_texts if t
+    )
+    artist_album_fields = [
+        _compact_text(_norm_text(x))
+        for x in (
+            *meta.artist_names,
+            *meta.artist_aliases,
+            meta.album_name,
+            *meta.album_aliases,
+        )
+        if x
+    ]
+    meta_pool_compact = " ".join(
+        _compact_text(_norm_text(x))
+        for x in (meta.title, *meta.title_aliases, meta.album_name, *meta.album_aliases)
+        if x
+    )
+
+    title_tokens = set(
+        _extract_match_tokens(" ".join(_norm_text(t) for t in title_texts))
+    )
+    meta_hits = 0
+    unmatched_count = 0
+    matched_meta_indices: set[int] = set()
+    for idx, part in enumerate(raw_parts):
+        pc = _compact_text(_norm_text(part))
+        if not pc:
+            continue
+        in_title = pc in title_compact_joined if len(pc) >= 2 else pc in title_tokens
+        if in_title:
+            continue
+        unmatched_count += 1
+        matched_artist_album = any(
+            (len(pc) >= 2 and pc in field) or (len(field) >= 2 and field in pc)
+            for field in artist_album_fields
+        )
+        matched_version = (
+            not has_version
+            and pc in _VERSION_TAG_TO_GROUP
+            and _match_version_token_in_pool(pc, meta_pool_compact)
+        )
+        if matched_artist_album or matched_version:
+            meta_hits += 1
+            matched_meta_indices.add(idx)
+
+    if meta_hits == 0 or unmatched_count == 0:
+        return 0.0, ""
+
+    bonus = 25.0 * (meta_hits / unmatched_count)
+    remaining_title_parts = [
+        part for idx, part in enumerate(raw_parts) if idx not in matched_meta_indices
+    ]
+    refined_title = " ".join(remaining_title_parts) if remaining_title_parts else ""
+    return bonus, refined_title
+
+
+def rank_song_candidates(
+    raw_songs: Sequence[dict[str, Any]],
+    *,
+    song_name: str = "",
+    artist: str = "",
+    version: str = "",
+    strict_match: bool = False,
+    discovery_mode: bool = False,
+) -> list[RankedCandidate]:
+    """四维确定性候选重排（标题 + 歌手/专辑 + 版本 + 热度）。"""
+    cleaned_title = str(song_name or "").strip()
+    cleaned_artist = str(artist or "").strip()
+    cleaned_version = str(version or "").strip()
+
+    has_artist = bool(cleaned_artist)
+    has_version = bool(cleaned_version)
+    effective_discovery = (
+        bool(discovery_mode)
+        or not cleaned_title
+        or (
+            has_artist
+            and _compact_text(_norm_text(cleaned_title))
+            == _compact_text(_norm_text(cleaned_artist))
+        )
+    )
+
+    metas = [
+        _extract_candidate_meta(song, idx)
+        for idx, song in enumerate(raw_songs)
+        if isinstance(song, dict) and song.get("id") is not None
+    ]
+    total = max(1, len(metas))
+    rank_weight = 12.0 if (not has_artist and not has_version) else 5.0
+
+    ranked: list[RankedCandidate] = []
+    for meta in metas:
+        artist_score, artist_matched = (
+            _compute_artist_score(cleaned_artist, meta) if has_artist else (0.0, False)
+        )
+        version_score, version_matched = (
+            _compute_version_score(cleaned_version, meta)
+            if has_version
+            else (0.0, False)
+        )
+
+        mixed_bonus = 0.0
+        title_query = cleaned_title
+        if not effective_discovery and not has_artist and cleaned_title:
+            mixed_bonus, refined_title = _compute_mixed_query_bonus(
+                cleaned_title, meta, has_artist=has_artist, has_version=has_version
+            )
+            if refined_title:
+                title_query = refined_title
+
+        cross_script_relaxed = False
+        if effective_discovery:
+            if cleaned_title:
+                raw_t_score, _ = _compute_title_score(cleaned_title, meta)
+                title_score = max(0.0, min(6.0, raw_t_score * 0.12))
+            else:
+                title_score = 0.0
+            title_matched = True
+        else:
+            title_score, title_matched = _compute_title_score(title_query, meta)
+            if (
+                not title_matched
+                and has_artist
+                and artist_matched
+                and not strict_match
+                and _is_cross_script_title_pair(cleaned_title, meta.title)
+            ):
+                title_matched = True
+                cross_script_relaxed = True
+                title_score = 0.0
+
+        rank_score = rank_weight * (1.0 - meta.raw_rank / total)
+        total_score = (
+            title_score + artist_score + mixed_bonus + version_score + rank_score
+        )
+
+        eligible = title_matched
+        if has_artist and not artist_matched:
+            eligible = False
+        if strict_match and has_version and not version_matched:
+            eligible = False
+
+        ranked.append(
+            RankedCandidate(
+                meta=meta,
+                score=total_score,
+                title_score=title_score,
+                artist_score=artist_score + mixed_bonus,
+                version_score=version_score,
+                rank_score=rank_score,
+                title_matched=title_matched,
+                artist_matched=artist_matched,
+                version_matched=version_matched,
+                cross_script_relaxed=cross_script_relaxed,
+                eligible=eligible,
+            )
+        )
+
+    ranked.sort(key=lambda item: (-item.score, item.meta.raw_rank))
+    return ranked
+
+
+def _format_candidate_list(
+    candidates: Sequence[RankedCandidate], limit: int = 5
+) -> str:
+    lines: list[str] = []
+    for idx, item in enumerate(candidates[:limit], 1):
+        meta = item.meta
+        lines.append(
+            f"{idx}. 《{meta.title}》- {meta.artists_display}（专辑：{meta.album_display}）[{meta.dur_str}]"
+        )
+    return "\n".join(lines)
 
 
 def _is_trial(info: dict[str, Any]) -> bool:
@@ -264,15 +868,43 @@ class NeteaseMusicAPI:
             return await self._session_getter()
         raise RuntimeError("HTTP session is not initialized")
 
-    async def search_songs(self, keyword: str, limit: int) -> list[dict[str, Any]]:
-        """Search for songs by keyword."""
-        session = await self._get_session()
-        url = f"{self.base_url}/search?keywords={urllib.parse.quote(keyword)}&limit={int(limit)}&type=1"
+    async def _fetch_search_endpoint(
+        self, session: aiohttp.ClientSession, url: str
+    ) -> tuple[bool, list[dict[str, Any]]]:
         async with session.get(url, timeout=DEFAULT_REQUEST_TIMEOUT) as r:
             r.raise_for_status()
             data = _as_dict(await r.json())
-            raw_songs = _as_list(_as_dict(data.get("result")).get("songs"))
-            return [song for song in raw_songs if isinstance(song, dict)]
+            if not data:
+                return False, []
+            code = data.get("code")
+            if code is not None and code != 200:
+                return False, []
+            result = data.get("result")
+            if not isinstance(result, dict):
+                return False, []
+            raw_songs = result.get("songs")
+            if raw_songs is None:
+                return ("songCount" in result), []
+            if not isinstance(raw_songs, list):
+                return False, []
+            return True, [song for song in raw_songs if isinstance(song, dict)]
+
+    async def search_songs(self, keyword: str, limit: int) -> list[dict[str, Any]]:
+        """Search for songs by keyword, preferring /cloudsearch with silent /search fallback."""
+        session = await self._get_session()
+        encoded = urllib.parse.quote(keyword)
+        safe_limit = max(1, int(limit))
+        cloud_url = f"{self.base_url}/cloudsearch?keywords={encoded}&limit={safe_limit}&type=1"
+        legacy_url = f"{self.base_url}/search?keywords={encoded}&limit={safe_limit}&type=1"
+        try:
+            ok, songs = await self._fetch_search_endpoint(session, cloud_url)
+            if ok:
+                return songs
+            logger.warning("[search_songs] /cloudsearch 返回格式异常，无感降级 /search")
+        except Exception as e:
+            logger.warning("[search_songs] /cloudsearch 失败，无感降级 /search: %s", _err_brief(e))
+        _, fallback_songs = await self._fetch_search_endpoint(session, legacy_url)
+        return fallback_songs
 
     async def get_song_details(self, song_id: int) -> dict[str, Any] | None:
         """Get detailed information for a single song."""
@@ -456,6 +1088,16 @@ class Main(star.Star):
             logger.warning("Netease Music plugin: ffmpeg not found in PATH. Record (voice) may fail.")
 
         self.cleanup_task: asyncio.Task | None = None
+        self._bg_tasks: set[asyncio.Task] = set()
+
+    def _spawn_bg_task(self, coro: Awaitable[Any], *, name: str = "") -> asyncio.Task:
+        """Spawn a tracked background delivery task cleaned up automatically on completion/terminate."""
+        if not hasattr(self, "_bg_tasks") or self._bg_tasks is None:
+            self._bg_tasks = set()
+        task = asyncio.create_task(coro, name=name or None)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
 
     def _get_search_limit(self) -> int:
         return max(1, min(50, _as_int(self.config.get("search_limit", 5), 5)))
@@ -501,6 +1143,15 @@ class Main(star.Star):
         self.waiting_users.clear()
         self.song_cache.clear()
         self.cleanup_task = None
+
+        bg_tasks = list(getattr(self, "_bg_tasks", ()) or ())
+        for task in bg_tasks:
+            if not task.done():
+                task.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+            if hasattr(self, "_bg_tasks") and self._bg_tasks is not None:
+                self._bg_tasks.clear()
 
         if self.http_session is not None:
             session = self.http_session
@@ -605,12 +1256,11 @@ class Main(star.Star):
 
         response_lines = [f"主人，我为您找到了 {len(songs)} 首歌曲喵！请回复数字告诉我您想听哪一首~"]
         for i, raw_song in enumerate(songs, 1):
-            song = _as_dict(raw_song)
-            title = str(song.get("name") or "未知歌曲")
-            artists = _format_artists(song.get("artists"))
-            album = str(_as_dict(song.get("album")).get("name") or "未知专辑")
-            dur_str = _format_duration(song.get("duration"))
-            response_lines.append(f"{i}. {title} - {artists} 《{album}》 [{dur_str}]")
+            meta = _extract_candidate_meta(_as_dict(raw_song), i - 1)
+            title = meta.title or "未知歌曲"
+            response_lines.append(
+                f"{i}. {title} - {meta.artists_display} 《{meta.album_display}》 [{meta.dur_str}]"
+            )
 
         await event.send(MessageChain([Plain("\n".join(response_lines))]))
 
@@ -619,6 +1269,401 @@ class Main(star.Star):
             self.song_cache.pop(previous["key"], None)
         self.song_cache[cache_key] = songs
         self.waiting_users[selection_key] = {"key": cache_key, "expire": time.time() + 60}
+
+    # --- LLM play_song Tool + 4D Reranker + Async Media Delivery ---
+
+    @staticmethod
+    def _format_llm_play_result(
+        status: str,
+        title: str,
+        *,
+        artists: str = "",
+        album: str = "",
+        dur_str: str = "",
+        note: str = "",
+    ) -> str:
+        """将播放结果转换为带完整元数据与明确失败分类的 LLM 返回值。"""
+        if artists or album or dur_str:
+            artist_text = artists or "未知歌手"
+            album_text = album or "未知专辑"
+            dur_text = dur_str or "0:00"
+            label = f"《{title}》- {artist_text}（专辑：{album_text}，时长：{dur_text}）"
+        else:
+            label = f"《{title}》"
+
+        if status == "ok":
+            return f"已播放{label}。{note}"
+        reason_map = {
+            "no_copyright": f"没放成：{label}没有版权（no_copyright），换一首试试。",
+            "paid_album": f"没放成：{label}属于付费数字专辑（paid_album），换一首试试。",
+            "trial_only": f"没放成：{label}为会员试听曲且解灰失败（trial_only），换一首试试。",
+            "unblock_failed": f"没放成：{label}未能获取到可用音源（unblock_failed），换一首试试。",
+            "upstream_error": f"没放成：{label}获取音源时上游服务异常（upstream_error），稍后再试。",
+            "detail_failed": f"没放成：{label}获取歌曲详情失败（detail_failed）。",
+            "expired": f"没放成：{label}搜索缓存已过期（expired），请重试。",
+            "bad_index": f"没放成：{label}选歌序号无效（bad_index）。",
+        }
+        return reason_map.get(status, f"没放成：{label}（{status}），换一首试试。")
+
+    async def _fetch_resolved_song(self, selected_song: dict[str, Any]) -> ResolvedSong:
+        """拉取歌曲详情并归一化元数据。"""
+        song_id = selected_song.get("id")
+        if song_id is None:
+            raise ValueError("歌曲缺少有效 ID。")
+        song_details = await self.api.get_song_details(song_id)
+        if not song_details:
+            raise ValueError("无法获取歌曲详细信息。")
+
+        title = str(song_details.get("name") or selected_song.get("name") or "未知歌曲")
+        artists = _format_artists(song_details.get("ar"))
+        al = _as_dict(song_details.get("al"))
+        album = str(al.get("name") or "未知专辑")
+        cover_url = str(al.get("picUrl") or "")
+        duration_ms = _as_int(song_details.get("dt"), 0)
+        dur_str = _format_duration(duration_ms)
+        return ResolvedSong(
+            song_id=song_id,
+            title=title,
+            artists=artists,
+            album=album,
+            dur_str=dur_str,
+            cover_url=cover_url,
+            duration_ms=duration_ms,
+        )
+
+    async def _send_background_fallback_notice(
+        self,
+        event: AstrMessageEvent,
+        title: str,
+        *,
+        audio_url: str | None = None,
+        song_id: Any = None,
+    ) -> None:
+        """后台异步推歌异常时的温和兜底提示，绝不静默吞错。"""
+        fallback_url = str(audio_url or "").strip()
+        if not fallback_url and song_id is not None:
+            try:
+                sid = int(str(song_id).strip())
+                if sid > 0:
+                    fallback_url = f"https://music.163.com/song?id={sid}"
+            except (TypeError, ValueError):
+                fallback_url = ""
+        text = (
+            f"《{title}》发送时出了点状况，可以先点链接听：{fallback_url}"
+            if fallback_url
+            else f"《{title}》发送失败了，稍后再试一次吧。"
+        )
+        try:
+            await event.send(MessageChain([Plain(text)]))
+        except Exception as e:
+            logger.warning(f"[play_song] 后台发送兜底提示失败: song={song_id} err={_err_brief(e)}")
+
+    async def _deliver_song_in_background(
+        self,
+        event: AstrMessageEvent,
+        num: int,
+        song: ResolvedSong,
+        audio_url: str,
+        audio_info: dict[str, Any] | None,
+    ) -> None:
+        """后台异步执行封面下载与音频推送，避免长时间阻塞 LLM 工具调用。"""
+        try:
+            await self._send_song_messages(
+                event,
+                num,
+                song.title,
+                song.artists,
+                song.album,
+                song.dur_str,
+                song.cover_url,
+                audio_url,
+                audio_info,
+            )
+        except asyncio.CancelledError:
+            logger.info(f"[play_song] 后台推送任务已取消: song={song.song_id}")
+            raise
+        except Exception as e:
+            logger.error(f"[play_song] 后台推送歌曲失败: song={song.song_id} err={_err_brief(e)}")
+            await self._send_background_fallback_notice(
+                event, song.title, audio_url=audio_url, song_id=song.song_id
+            )
+
+    async def _deliver_audio_failure_in_background(
+        self, event: AstrMessageEvent, song_id: Any, status: str
+    ) -> None:
+        """取流失败后的后台提示发送，不阻塞 LLM 工具返回。"""
+        try:
+            await event.send(MessageChain([Plain(self._audio_fail_text(status))]))
+        except asyncio.CancelledError:
+            logger.info(f"[play_song] 后台失败提示任务已取消: song={song_id}")
+            raise
+        except Exception as e:
+            logger.warning(f"[play_song] 后台发送取流失败提示异常: song={song_id} err={_err_brief(e)}")
+
+    async def _gather_and_rank_candidates(
+        self,
+        *,
+        song_name: str,
+        artist: str,
+        version: str,
+        strict_match: bool,
+        discovery_mode: bool,
+    ) -> list[RankedCandidate]:
+        """双阶段候选补捞（<= 2 次检索请求）+ 四维确定性重排。"""
+        base_limit = max(10, self._get_search_limit())
+        primary_terms = list(dict.fromkeys(x for x in (song_name, artist, version) if x))
+        primary_q = " ".join(primary_terms)
+
+        pass1 = await self.api.search_songs(primary_q, base_limit)
+        pool: list[dict[str, Any]] = []
+        seen_ids: set[Any] = set()
+
+        def _append_unique(items: Sequence[dict[str, Any]]) -> None:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                sid = item.get("id")
+                if sid is None or sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                pool.append(item)
+                if len(pool) >= MAX_CANDIDATE_POOL_SIZE:
+                    break
+
+        _append_unique(pass1 or [])
+        ranked = rank_song_candidates(
+            pool,
+            song_name=song_name,
+            artist=artist,
+            version=version,
+            strict_match=strict_match,
+            discovery_mode=discovery_mode,
+        )
+
+        has_strong_match = any(
+            item.eligible and (not version or item.version_matched) for item in ranked
+        )
+        if not has_strong_match and (artist or version):
+            fallback_q = ""
+            fallback_limit = 15
+            if version and artist and song_name:
+                fallback_q = f"{song_name} {artist}"
+                fallback_limit = max(10, base_limit)
+            elif version and song_name:
+                fallback_q = song_name
+            elif artist and song_name and not discovery_mode:
+                fallback_q = song_name
+            elif discovery_mode and artist and not pool:
+                fallback_q = artist
+
+            if fallback_q and fallback_q != primary_q:
+                try:
+                    pass2 = await self.api.search_songs(fallback_q, fallback_limit)
+                    _append_unique(pass2 or [])
+                except Exception as e:
+                    logger.warning(f"[play_song] Pass-2 补捞失败，保留 Pass-1 候选: {_err_brief(e)}")
+                ranked = rank_song_candidates(
+                    pool,
+                    song_name=song_name,
+                    artist=artist,
+                    version=version,
+                    strict_match=strict_match,
+                    discovery_mode=discovery_mode,
+                )
+
+        return ranked
+
+    @staticmethod
+    def _build_mismatch_feedback(
+        *,
+        song_name: str,
+        artist: str,
+        version: str,
+        strict_match: bool,
+        ranked: Sequence[RankedCandidate],
+    ) -> str:
+        top5 = _format_candidate_list(ranked, limit=5)
+        if artist and not any(c.artist_matched for c in ranked):
+            if song_name:
+                return (
+                    f"未找到由「{artist}」演唱/演奏的《{song_name}》，未自动替播其他版本。"
+                    f"相近候选如下（请核对曲名或歌手后重试）：\n{top5}"
+                )
+            return (
+                f"未找到与歌手/演奏者「{artist}」匹配的曲目，未自动播放。"
+                f"相近候选如下：\n{top5}"
+            )
+        if strict_match and version and not any(
+            c.title_matched and (not artist or c.artist_matched) and c.version_matched
+            for c in ranked
+        ):
+            return (
+                f"严格匹配模式下未找到满足版本「{version}」的曲目，未自动播放。"
+                f"相近候选如下（可调整参数或关闭 strict_match 重试）：\n{top5}"
+            )
+        return (
+            f"未找到与《{song_name}》标题匹配的曲目，已拦截跨曲错播。"
+            f"相近候选如下（请核对曲名或歌手后重试）：\n{top5}"
+        )
+
+    @_llm_tool()
+    async def play_song(
+        self,
+        event: AstrMessageEvent,
+        song_name: str = "",
+        artist: str = "",
+        version: str = "",
+        strict_match: bool = False,
+        preview_only: bool = False,
+        discovery_mode: bool = False,
+    ) -> str:
+        """当用户希望在聊天中点歌、放歌，或请你分享一首指定歌手/演奏者/版本的歌曲时调用。
+        插件会拉取多条候选并按「歌名 + 歌手/演奏者/专辑 + 版本特征 + 热度」四维精准重排，校验真实可播直链后再异步发送。
+
+        Args:
+            song_name(string): 可选。纯歌曲或乐曲名称（请勿把歌手名与版本词混进歌名里），例如 "Lemon"、"晴天"、"月光奏鸣曲"。泛点某位歌手或某类风格时可留空并设 discovery_mode=true。
+            artist(string): 可选。指定演唱者、演奏者、乐团、厂牌或专辑署名（如 "周杰伦"、"米津玄師"、"郎朗"）。当用户明确指定特定演唱者或演奏版本时，请填写曲库中的真实署名。
+            version(string): 可选。期望的版本或编曲特征，如 "piano"、"instrumental"、"live"、"acoustic" 或专辑关键词。
+            strict_match(boolean): 可选，默认 false。设为 true 时，若搜索结果中没有任何候选严格匹配指定歌名/歌手/版本，绝不降级放行，仅返回候选清单供换词重试。
+            preview_only(boolean): 可选，默认 false。设为 true 时仅返回排序后的前 5 条候选（含歌名、歌手、专辑、时长）而不立即播放。
+            discovery_mode(boolean): 可选，默认 false。当用户说「随便来首某人的歌」「来首轻快钢琴曲」这类未指定具体曲名的泛点请求时设为 true，此时 song_name 可留空或填氛围词，插件将豁免标题硬拦截并按歌手/版本/热度选曲。
+        """
+        cleaned_name = str(song_name or "").strip()
+        cleaned_artist = str(artist or "").strip()
+        cleaned_version = str(version or "").strip()
+        if not (cleaned_name or cleaned_artist or cleaned_version):
+            return "点歌失败：歌名不能为空，请提供要播放的歌名、歌手或版本关键词。"
+
+        astr_event = getattr(getattr(event, "context", None), "event", None) or event
+        query_label = " ".join(
+            x for x in (cleaned_name, cleaned_artist, cleaned_version) if x
+        )
+
+        try:
+            ranked = await self._gather_and_rank_candidates(
+                song_name=cleaned_name,
+                artist=cleaned_artist,
+                version=cleaned_version,
+                strict_match=bool(strict_match),
+                discovery_mode=bool(discovery_mode),
+            )
+        except (TimeoutError, aiohttp.ClientConnectionError, OSError) as e:
+            logger.error(f"[play_song] server unreachable: {_err_brief(e)}")
+            return "点歌失败（server_unreachable）：连不上音乐服务器（可能没启动）。"
+        except Exception as e:
+            logger.error(f"[play_song] search failed: {_err_brief(e)}")
+            return "点歌失败（upstream_error）：音乐服务器搜索异常。"
+
+        if not ranked:
+            return f"没找到「{query_label}」，换个歌名再试。"
+
+        if preview_only:
+            return (
+                "已检索到以下候选（按匹配度排序，未播放）：\n"
+                + _format_candidate_list(ranked, limit=5)
+            )
+
+        eligible_candidates = [c for c in ranked if c.eligible]
+        if not eligible_candidates:
+            return self._build_mismatch_feedback(
+                song_name=cleaned_name,
+                artist=cleaned_artist,
+                version=cleaned_version,
+                strict_match=bool(strict_match),
+                ranked=ranked,
+            )
+
+        top_candidates = eligible_candidates[:TOP_PLAYABLE_FALLBACK_LIMIT]
+        first_audio_failure: tuple[ResolvedSong, str] | None = None
+        first_detail_failure: tuple[str, str, str, str] | None = None
+
+        for cand in top_candidates:
+            fallback_title = cand.meta.title or cleaned_name or query_label
+            try:
+                resolved = await self._fetch_resolved_song(cand.meta.raw)
+            except Exception as e:
+                logger.error(f"[play_song] detail failed: {_err_brief(e)}")
+                if first_detail_failure is None:
+                    first_detail_failure = (
+                        fallback_title,
+                        cand.meta.artists_display,
+                        cand.meta.album_display,
+                        cand.meta.dur_str,
+                    )
+                continue
+
+            try:
+                audio = await self.api.get_audio_url(
+                    resolved.song_id,
+                    self.config.get("quality", "exhigh"),
+                    self.config.get("cookie", ""),
+                    resolved.duration_ms,
+                )
+            except Exception as e:
+                logger.error(f"[play_song] audio url lookup failed: {_err_brief(e)}")
+                if first_audio_failure is None:
+                    first_audio_failure = (resolved, "upstream_error")
+                continue
+
+            audio_url = str(audio.url or "").strip()
+            if audio.status != "ok" or not audio_url:
+                fail_status = audio.status if audio.status != "ok" else "unblock_failed"
+                logger.info(
+                    f"[play_song] song={resolved.song_id} 音源不可用(status={fail_status})，尝试顺延下一候选"
+                )
+                if first_audio_failure is None:
+                    first_audio_failure = (resolved, fail_status)
+                continue
+
+            self._spawn_bg_task(
+                self._deliver_song_in_background(
+                    astr_event, 1, resolved, audio_url, audio.info
+                ),
+                name=f"netease-play-{resolved.song_id}",
+            )
+            note = (
+                f"（注：该曲目名称与专辑未显式标注「{cleaned_version}」，请按实际歌手与专辑名确认）"
+                if (cleaned_version and not cand.version_matched)
+                else ""
+            )
+            return self._format_llm_play_result(
+                "ok",
+                resolved.title,
+                artists=resolved.artists,
+                album=resolved.album,
+                dur_str=resolved.dur_str,
+                note=note,
+            )
+
+        if first_audio_failure is not None:
+            failed_song, fail_status = first_audio_failure
+            self._spawn_bg_task(
+                self._deliver_audio_failure_in_background(
+                    astr_event, failed_song.song_id, fail_status
+                ),
+                name=f"netease-fail-{failed_song.song_id}",
+            )
+            return self._format_llm_play_result(
+                fail_status,
+                failed_song.title,
+                artists=failed_song.artists,
+                album=failed_song.album,
+                dur_str=failed_song.dur_str,
+            )
+
+        err_title, err_artists, err_album, err_dur = first_detail_failure or (
+            query_label,
+            "",
+            "",
+            "",
+        )
+        return self._format_llm_play_result(
+            "detail_failed",
+            err_title,
+            artists=err_artists,
+            album=err_album,
+            dur_str=err_dur,
+        )
 
     @staticmethod
     def _audio_fail_text(status: str) -> str:
