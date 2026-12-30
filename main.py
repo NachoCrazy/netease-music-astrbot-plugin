@@ -456,6 +456,8 @@ class Main(star.Star):
             logger.warning("Netease Music plugin: ffmpeg not found in PATH. Record (voice) may fail.")
 
         self.cleanup_task: asyncio.Task | None = None
+        self._recent_search_dispatches: dict[tuple[str, str, str], float] = {}
+        self._handled_search_event_ids: dict[int, float] = {}
 
     def _get_search_limit(self) -> int:
         return max(1, min(50, _as_int(self.config.get("search_limit", 5), 5)))
@@ -500,6 +502,10 @@ class Main(star.Star):
                 logger.info("Netease Music plugin: Background cleanup task cancelled.")
         self.waiting_users.clear()
         self.song_cache.clear()
+        if hasattr(self, "_recent_search_dispatches") and self._recent_search_dispatches is not None:
+            self._recent_search_dispatches.clear()
+        if hasattr(self, "_handled_search_event_ids") and self._handled_search_event_ids is not None:
+            self._handled_search_event_ids.clear()
         self.cleanup_task = None
 
         if self.http_session is not None:
@@ -535,23 +541,93 @@ class Main(star.Star):
 
     # --- Event Handlers ---
 
+    @staticmethod
+    def _extract_event_message_id(event: AstrMessageEvent) -> str:
+        """Extract platform message_id from an event when available."""
+        msg_obj = getattr(event, "message_obj", None)
+        raw_id = getattr(msg_obj, "message_id", None)
+        if raw_id is None:
+            raw_id = getattr(event, "message_id", None)
+        return str(raw_id).strip() if raw_id is not None else ""
+
+    def _claim_search_dispatch(
+        self, event: AstrMessageEvent, *, ttl_seconds: float = 10.0
+    ) -> bool:
+        """Ensure each incoming search message/event is dispatched at most once across handlers."""
+        now = time.monotonic()
+        if not hasattr(self, "_recent_search_dispatches") or self._recent_search_dispatches is None:
+            self._recent_search_dispatches = {}
+        if not hasattr(self, "_handled_search_event_ids") or self._handled_search_event_ids is None:
+            self._handled_search_event_ids = {}
+
+        cutoff = now - ttl_seconds
+        if len(self._recent_search_dispatches) > 64:
+            self._recent_search_dispatches = {
+                k: ts for k, ts in self._recent_search_dispatches.items() if ts >= cutoff
+            }
+        if len(self._handled_search_event_ids) > 64:
+            self._handled_search_event_ids = {
+                k: ts for k, ts in self._handled_search_event_ids.items() if ts >= cutoff
+            }
+
+        if getattr(event, "_netease_search_claimed", False):
+            return False
+
+        ev_id = id(event)
+        prev_ev_ts = self._handled_search_event_ids.get(ev_id)
+        if prev_ev_ts is not None and prev_ev_ts >= cutoff:
+            return False
+
+        msg_id = self._extract_event_message_id(event)
+        msg_key: tuple[str, str, str] | None = None
+        if msg_id:
+            session_id, sender_id = self._selection_key(event)
+            msg_key = (session_id, sender_id, msg_id)
+            prev_msg_ts = self._recent_search_dispatches.get(msg_key)
+            if prev_msg_ts is not None and prev_msg_ts >= cutoff:
+                return False
+
+        if msg_key is not None:
+            self._recent_search_dispatches[msg_key] = now
+        try:
+            setattr(event, "_netease_search_claimed", True)
+        except Exception:
+            # Fall back to id(event) tracking only when the event rejects dynamic attributes.
+            self._handled_search_event_ids[ev_id] = now
+        return True
+
     @filter.command("点歌", alias={"music", "听歌", "网易云"})
     async def cmd_handler(self, event: AstrMessageEvent, keyword: GreedyStr = ""):
         """Handles the '/点歌' command."""
+        stop = getattr(event, "stop_event", None)
+        if callable(stop):
+            stop()
         cleaned = str(keyword or "").strip()
         if not cleaned:
             await event.send(MessageChain([Plain("主人，请告诉我您想听什么歌喵~ 例如：/点歌 Lemon")]))
+            return
+        if not self._claim_search_dispatch(event):
             return
         await self.search_and_show(event, cleaned)
 
     @filter.regex(r"(?i)^(来.?一首|播放|听.?听|点歌|唱.?一首|来.?首)\s*([^\s].+?)(的歌|的歌曲|的音乐|歌|曲)?$")
     async def natural_language_handler(self, event: AstrMessageEvent):
         """Handles song requests in natural language."""
-        match = re.search(r"(?i)^(来.?一首|播放|听.?听|点歌|唱.?一首|来.?首)\s*([^\s].+?)(的歌|的歌曲|的音乐|歌|曲)?$", event.message_str)
+        is_stopped = getattr(event, "is_stopped", None)
+        if callable(is_stopped) and is_stopped():
+            return
+        match = re.search(
+            r"(?i)^(来.?一首|播放|听.?听|点歌|唱.?一首|来.?首)\s*([^\s].+?)(的歌|的歌曲|的音乐|歌|曲)?$",
+            getattr(event, "message_str", "") or "",
+        )
         if match:
             keyword = match.group(2).strip()
             if keyword:
-                event.stop_event()
+                if not self._claim_search_dispatch(event):
+                    return
+                stop = getattr(event, "stop_event", None)
+                if callable(stop):
+                    stop()
                 await self.search_and_show(event, keyword)
 
     @filter.regex(r"^\d+$", priority=999)
